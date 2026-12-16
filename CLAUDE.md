@@ -222,3 +222,10 @@ Collapse symbols (user): > (mdi:chevron-right) when collapsed, V (mdi:chevron-do
 written as text to that step's `data.code` by path; folded Actions section shows "needs a code". Rule options come
 from `sb_watch/options`; diagnostics only when the command is unknown (older integration). RELEASE WITH sb_watch
 0.14.0: an older card on 0.14 sees redacted codes, and its saves of rules with a code are refused.
+
+## v0.13.1 (2026-12-16) — problems on the row, and first
+
+User: the list gave no sign that a rule was broken ("needs a code" only showed inside the editor). `_problems(r)` =
+what is wrong with the RULE, not with what it watches: `check_actions` per rule at load (`r.badCodes`),
+`last_action.result === "failed"`, `unreadable`, missing entity. Red line(s) on the row, tint bad, sorted first
+(then by name; paused rules keep their place), and "· N need attention" in the open header too.
