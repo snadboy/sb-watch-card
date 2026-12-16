@@ -26,6 +26,10 @@ The card stores nothing: creating, editing and deleting go through SB Watch's co
 options flows (admin login required). A rule made here has the usual device page with
 Active, Count and Paused entities, and every action it runs is written to the Logbook.
 
+**Codes** (SB Watch ≥ 0.14): an action on a lock or alarm panel that asks for a code gets its
+own **Code** box under the actions. It says when the code is missing or the wrong length, or
+that the entity's default code will be used. The code is kept as text, so a leading 0 survives.
+
 
 ## Every rule, with the full editor — `rules: all`
 

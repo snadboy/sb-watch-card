@@ -215,3 +215,10 @@ Collapse: a chevron at the end of the header hides / shows the entries ("Hide th
 
 ## v0.12.1 (2026-10-15)
 Collapse symbols (user): > (mdi:chevron-right) when collapsed, V (mdi:chevron-down) when expanded — everywhere: header fold, Scheduler step disclose, Entity Browser collapse, SB Watch editor sections (rotate 90° when open).
+
+## v0.13.0 (2026-12-16) — Code boxes; options from SB Watch, not diagnostics
+
+`_codeBox` (both dialogs): one box per step that `sb_watch/check_actions` (sb_watch ≥ 0.14) says needs a code,
+written as text to that step's `data.code` by path; folded Actions section shows "needs a code". Rule options come
+from `sb_watch/options`; diagnostics only when the command is unknown (older integration). RELEASE WITH sb_watch
+0.14.0: an older card on 0.14 sees redacted codes, and its saves of rules with a code are refused.

@@ -16,7 +16,7 @@
  * list of rows — state / range / rate — each with its own duration), with live
  * counts. Needs sb_watch ≥ 0.13.0 and sb_filter ≥ 0.7.0 (named filters).
  */
-const VERSION = "0.12.1";
+const VERSION = "0.13.0";
 const CARD = "sb-watch-card";
 const DUR_RX = /^(?:(\d+(?:\.\d+)?)\s*([dhms])\s*)+$|^\d+(?:\.\d+)?$/i;
 const UNIT = { d: 86400, h: 3600, m: 60, s: 1 };
@@ -149,6 +149,16 @@ dialog.sbw-ed[open] { display: flex; flex-direction: column; }
 .sbw-ed .yamlnote { font-size: .85em; color: var(--warning-color, orange); margin: 2px 0 8px; }
 `;
 
+const CODE_STYLE = `
+.coderow { margin: 8px 0 4px; font-size: .9em; }
+.coderow label { display: block; font-size: .9em; color: var(--secondary-text-color); margin-bottom: 3px; }
+.coderow input[type=text] { width: 100%; max-width: 260px; font: inherit; color: var(--primary-text-color); background: var(--secondary-background-color, rgba(127,127,127,.08)); border: 1px solid var(--divider-color); border-radius: 6px; padding: 6px 8px; box-sizing: border-box; }
+.coderow input[type=text]:focus { outline: none; border-color: var(--primary-color); }
+.coderow input[type=text].bad { border-color: var(--error-color); }
+.coderow .codesay { color: var(--secondary-text-color); font-size: .9em; padding-top: 3px; }
+.coderow .codesay.bad { color: var(--error-color); }
+.sbw-ed .pill.warn { background: none; color: var(--error-color); box-shadow: inset 0 0 0 1px var(--error-color); }
+`;
 const DIALOG_STYLE = `
 dialog.sbw-adddlg { border: none; border-radius: 12px; padding: 0; width: min(440px, 92vw); background: var(--card-background-color, #fff); color: var(--primary-text-color); box-shadow: 0 8px 32px rgba(0,0,0,.35); }
 dialog.sbw-adddlg::backdrop { background: rgba(0,0,0,.45); }
@@ -285,10 +295,17 @@ class SbWatchCard extends HTMLElement {
     // (≤ once a minute, and after an edit): 0.5.0 cached them for the card's
     // lifetime, so a window added elsewhere showed as "always" here while the
     // status said "not in effect now".
+    // sb_watch ≥ 0.14 answers in one call, codes included; its diagnostics have them redacted,
+    // so diagnostics are read only when an older SB Watch does not know the command.
     const known = new Map(this._rules.map((r) => [r.entryId, r.options]));
+    let stored = null, older = false;
+    try { stored = (await conn.sendMessagePromise({ type: "sb_watch/options" })).options || {}; }
+    catch (e) { older = e?.code === "unknown_command"; }
     await Promise.all(rules.map(async (r) => {
-      try { const d = await this._hass.callApi("GET", `diagnostics/config_entry/${r.entryId}`); r.options = d?.data?.options || {}; }
-      catch (e) { r.options = known.get(r.entryId) || {}; }
+      if (older) {
+        try { const d = await this._hass.callApi("GET", `diagnostics/config_entry/${r.entryId}`); r.options = d?.data?.options || {}; }
+        catch (e) { r.options = known.get(r.entryId) || {}; }
+      } else r.options = stored?.[r.entryId] || known.get(r.entryId) || {};
       const w = parseDuration(r.options.warn_ahead);
       r.warn = r.options.action === "notify_then_act" && w != null ? w : 0;
       r.acts = r.options.action === "notify_then_act" || r.options.action === "act";
@@ -381,7 +398,8 @@ class SbWatchCard extends HTMLElement {
   _flowError(res) {
     const WORDS = { no_source: "Pick a filter or some entities", pick_one: "Pick a filter OR entities, not both", filter_missing: "That filter no longer exists", bad_trigger: "A trigger row is unreadable", unknown_value: "A state no selected entity can be in", empty_filter: "The rule selects nothing — fill a row or add a trigger",
       bad_yaml: "The YAML does not parse as a mapping", bad_duration: "Unreadable duration", no_name: "Give the rule a name", bad_notify: "A notify service looks like notify.mobile_app_phone",
-      bad_actions: "Add at least one action, or turn the actions off", bad_act: "Choose what to do", bad_script: "Pick a script", bad_action: "Unknown action" };
+      bad_actions: "Add at least one action, or turn the actions off", bad_act: "Choose what to do", bad_script: "Pick a script", bad_action: "Unknown action",
+      bad_code: "A code must be text: put it in quotes, like \"0123\" (as a number it loses a leading 0)", redacted_code: "The code was hidden from this editor; reload the page and try again" };
     if (!res.errors) return `unexpected step ${res.step_id || res.type}`;
     const detail = res.description_placeholders?.unmatched;
     return Object.values(res.errors).map((k) => WORDS[k] || k).join("; ") + (detail ? `: ${detail}` : "");
@@ -620,6 +638,55 @@ class SbWatchCard extends HTMLElement {
     this._render();
   }
 
+  // ---- codes: a lock that asks for one refuses the action without it ---------------
+  // HA's action editor has the field, but folded away and optional. So each step that acts on
+  // such an entity gets its own Code box under the actions, saying whether it will work.
+  // SB Watch decides which steps those are (sb_watch/check_actions); the code is always kept
+  // as TEXT in the step's data.code. get() → the actions, set(list) ← the changed ones,
+  // flag(bool) ← whether a step is going to be refused.
+  _codeBox(box, { get, set, source, flag }) {
+    const h = this._hass; let timer = null, seq = 0, drawn = "[]";
+    const at = (list, path) => path.reduce((n, k) => n?.[k], list);
+    const withCode = (node, path, code) => {
+      if (path.length) { const c = Array.isArray(node) ? [...node] : { ...node }; c[path[0]] = withCode(node[path[0]], path.slice(1), code); return c; }
+      const data = { ...(node.data || {}) };
+      if (code) data.code = code; else delete data.code;
+      return { ...node, data };
+    };
+    const SAY = {
+      ok: () => ["", ""], default: () => ["", "Empty: the default code in the entity's settings is used."],
+      missing: (s) => ["bad", `Needs a code${s.format ? ` (${s.format})` : ""}: without one Home Assistant refuses this action.`],
+      mismatch: (s) => ["bad", `Not a code it accepts${s.format ? ` (${s.format})` : ""}.`],
+      number: () => ["bad", "Stored as a number, so a leading 0 is lost. Type the code again here."],
+    };
+    const check = async () => {
+      const mine = ++seq; let steps;
+      try { steps = (await h.connection.sendMessagePromise({ type: "sb_watch/check_actions", source: source() || {}, actions: get() || [] })).steps || []; }
+      catch (e) { steps = []; }                // an older SB Watch: HA's own field is still there
+      if (mine !== seq || !box.isConnected) return;
+      const sig = JSON.stringify(steps.map((s) => [s.path, s.action, s.names]));
+      if (sig !== drawn) {
+        drawn = sig;
+        box.innerHTML = steps.map((s, i) => `<div class="coderow"><label for="sbw-code-${i}">Code for ${esc(s.action)} · ${esc(s.names.join(", "))}</label>
+          <input type="text" id="sbw-code-${i}" autocomplete="off" spellcheck="false"><div class="codesay"></div></div>`).join("");
+      }
+      let refused = false;
+      steps.forEach((s, i) => {
+        const row = box.children[i], inp = row.querySelector("input"), say = row.querySelector(".codesay");
+        const stored = at(get(), s.path)?.data?.code;
+        if (inp !== this.shadowRoot.activeElement) inp.value = stored == null ? "" : String(stored);
+        inp.inputMode = /digits/.test(s.format) ? "numeric" : "text";
+        const [cls, text] = (SAY[s.status] || SAY.ok)(s);
+        say.textContent = text; say.classList.toggle("bad", !!cls); inp.classList.toggle("bad", !!cls);
+        if (cls) refused = true;
+        inp.oninput = () => { set(withCode(get(), s.path, inp.value.trim())); refresh(); };
+      });
+      flag?.(refused);
+    };
+    const refresh = () => { clearTimeout(timer); timer = setTimeout(check, 250); };
+    return refresh;
+  }
+
   async _openEditor(rule, opts = {}) {
     if (!(await loadHaForm())) { this._error = "HA's form element did not load — open any card editor once and reload."; this._render(); return; }
     this.shadowRoot.querySelectorAll("dialog.sbw-ed").forEach((x) => x.remove());
@@ -641,7 +708,7 @@ class SbWatchCard extends HTMLElement {
     };
     const d = document.createElement("dialog"); d.className = "sbw-ed";
     const sec = (cls, icon, title, pill, open) => `<details class="sec ${cls}" ${open ? "open" : ""}><summary><ha-icon class="si" icon="${icon}"></ha-icon><span>${title}</span><span class="grow"></span>${pill ? `<span class="pill muted ${pill}"></span>` : ""}<ha-icon class="chev" icon="mdi:chevron-right"></ha-icon></summary>`;
-    d.innerHTML = `<style>${EDITOR_STYLE}</style>
+    d.innerHTML = `<style>${EDITOR_STYLE}${CODE_STYLE}</style>
       <div class="dh"><span>${rule ? "Edit rule" : copyOf ? `Duplicate of “${esc(src.name)}”` : "New rule"}</span><button class="x" title="Close">✕</button></div>
       <div class="db">
         <label class="fl">Rule name</label><input type="text" class="name" placeholder="Batteries low">
@@ -657,7 +724,7 @@ class SbWatchCard extends HTMLElement {
           <div class="trigs"></div><datalist id="sbw-vals"></datalist>
           <button class="mini addtrig">+ Add trigger</button>
         </details>
-        ${sec("s-act", "mdi:bell-outline", "Actions", "p-act", false)}<div class="secbody actbox"></div></details>
+        ${sec("s-act", "mdi:bell-outline", "Actions", "p-act", false)}<div class="secbody"><div class="actbox"></div><div class="codebox"></div></div></details>
         ${sec("s-eff", "mdi:clock-outline", "When the rule is in effect", "p-eff", false)}<div class="secbody effbox"></div></details>
         ${sec("s-adv", "mdi:tune", "Advanced", "", false)}<div class="secbody advbox"></div></details>
         <div class="msg err" style="display:none"></div>
@@ -680,6 +747,7 @@ class SbWatchCard extends HTMLElement {
     const rowOf = (t) => ({ kind: t.kind, value: String(t.value || "").trim(), for: joinDur(t.n, t.u), ...(t.kind === "rate" ? { per: t.per || "h" } : {}) });
     const preview = (source, triggers) => h.connection.sendMessagePromise({ type: "sb_watch/preview", source, triggers });
     const refresh = () => {
+      codes();                     // a templated target stands for the entities picked here
       clearTimeout(timer);
       timer = setTimeout(async () => {
         const mine = ++seq, pSel = $(".p-sel"), pTrig = $(".p-trig");
@@ -739,9 +807,12 @@ class SbWatchCard extends HTMLElement {
       f.addEventListener("value-changed", (e) => { e.stopPropagation(); onChange(e.detail.value, f); });
       $(box).appendChild(f); return f;
     };
+    let noCode = false;           // a step will be refused for want of a code: say so on the folded section
     const pills = () => {
       const n = Array.isArray(dr.actions) ? dr.actions.length : 0;
       $(".p-act").textContent = src && !dr.actionsTouched ? ({ none: "none", notify: "notify", notify_then_act: "notify, then act", act: "act" }[o.action || "none"]) : [dr.notify ? "notify" : "", n ? `${n} action${n === 1 ? "" : "s"}` : ""].filter(Boolean).join(", then ") || "none";
+      if (noCode) $(".p-act").textContent += " · needs a code";
+      $(".p-act").classList.toggle("warn", noCode);
       const parts = []; if (dr.window) parts.push(`${hhmm(dr.start)}–${hhmm(dr.end)}`); if (dr.days) parts.push(dr.dayList.length && dr.dayList.length < 7 ? dr.dayList.map((x) => DAY_LABEL[x] || x).join(" ") : "every day");
       $(".p-eff").textContent = parts.join(", ") || "always";
       $(".yamlnote").style.display = dr.yaml.trim() ? "" : "none";
@@ -749,7 +820,10 @@ class SbWatchCard extends HTMLElement {
     const actForm = form(".actbox", () => [{ name: "notify", selector: { boolean: {} } }, { name: "actions", selector: { action: {} } }],
       { notify: "Notify first", actions: "then run these actions" },
       { notify: "To the rule's notify service, else this card's, else the one your other rules use, else a persistent notification.", actions: "Leave empty to only notify / track. entity_id, entity_ids and rule are available as variables. With a notification first, the actions run the rule's warn-ahead later." },
-      (v) => { dr.notify = v.notify !== false && !!v.notify; dr.actions = v.actions || []; dr.actionsTouched = true; pills(); });
+      (v) => { dr.notify = v.notify !== false && !!v.notify; dr.actions = v.actions || []; dr.actionsTouched = true; pills(); codes(); });
+    const codes = this._codeBox($(".codebox"), { get: () => dr.actions, source: srcCfg,
+      set: (list) => { dr.actions = list; dr.actionsTouched = true; actForm.data = { ...dr }; pills(); },
+      flag: (refused) => { noCode = refused; pills(); } });
     const effSchema = () => [{ name: "window", selector: { boolean: {} } }, ...(dr.window ? [{ name: "start", selector: { time: {} } }, { name: "end", selector: { time: {} } }] : []),
       { name: "days", selector: { boolean: {} } }, ...(dr.days ? [{ name: "dayList", selector: { select: { multiple: true, mode: "list", options: WEEKDAYS.map((x) => ({ value: x, label: DAY_LABEL[x] })) } } }] : [])];
     const effForm = form(".effbox", effSchema, { window: "Only during a time window", start: "From", end: "Until", days: "Only on these days", dayList: "Days" },
@@ -825,7 +899,7 @@ class SbWatchCard extends HTMLElement {
     if (!(await loadHaForm())) { this._error = "HA's form element did not load — open any card editor once and reload."; this._render(); return; }
     this.shadowRoot.querySelectorAll("dialog.sbw-adddlg").forEach((d) => d.remove());
     const d = document.createElement("dialog"); d.className = "sbw-adddlg";
-    d.innerHTML = `<style>${DIALOG_STYLE}</style><div class="dh"><span>${rule ? "Edit timeout rule" : opts.copy ? "Duplicate timeout rule" : "Add a timeout rule"}</span><button class="x" title="Close">✕</button></div><div class="db"><div class="formbox"></div><div class="msg err" style="display:none"></div></div>
+    d.innerHTML = `<style>${DIALOG_STYLE}${CODE_STYLE}</style><div class="dh"><span>${rule ? "Edit timeout rule" : opts.copy ? "Duplicate timeout rule" : "Add a timeout rule"}</span><button class="x" title="Close">✕</button></div><div class="db"><div class="formbox"></div><div class="codebox"></div><div class="noticebox"></div><div class="msg err" style="display:none"></div></div>
       <div class="df"><button class="cancel">Cancel</button><button class="ok">${rule ? "Save" : "Create rule"}</button></div>`;
     // Inside the card's shadow root, NOT document.body: HA's action/target editors
     // take their registries and states from Lit contexts provided by the app
@@ -871,6 +945,8 @@ class SbWatchCard extends HTMLElement {
       if (dom === "lock") return [{ action: "lock.lock", target: { entity_id: entityId } }];
       return [];
     };
+    const codes = this._codeBox(d.querySelector(".codebox"), { get: () => this._draft?.actions, source: () => (this._draft?.entity ? { entities: [this._draft.entity] } : null),
+      set: (list) => { this._draft = { ...this._draft, actions: list }; if (this._form) this._form.data = this._draft; } });
     const build = () => {
       if (!box.isConnected) return;
       const dr = this._draft;
@@ -914,11 +990,11 @@ class SbWatchCard extends HTMLElement {
         }
         const wasW = prev.window, wasD = prev.days;
         this._draft = next;
-        updateNotice();
+        updateNotice(); codes();
         if (next.window !== wasW || next.days !== wasD) build();
       });
-      box.innerHTML = ""; box.appendChild(f); box.appendChild(notice); this._form = f;
-      updateNotice();
+      box.innerHTML = ""; box.appendChild(f); d.querySelector(".noticebox").appendChild(notice); this._form = f;
+      updateNotice(); codes();
     };
     if (src) { await fetchVocab(src.entity); }
     build();
